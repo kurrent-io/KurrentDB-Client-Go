@@ -330,6 +330,19 @@ func collectRoles(value interface{}) ([]string, error) {
 		return []string{roleValue}, nil
 	case []string:
 		return roleValue, nil
+	case []interface{}:
+		// Several roles, as encoding/json decodes a JSON array.
+		roles := make([]string, len(roleValue))
+		for i, role := range roleValue {
+			name, ok := role.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid acl role value: %v", roleValue)
+			}
+
+			roles[i] = name
+		}
+
+		return roles, nil
 	default:
 		return nil, fmt.Errorf("invalid acl role value: %v", roleValue)
 	}
