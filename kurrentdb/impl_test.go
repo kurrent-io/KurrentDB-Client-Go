@@ -104,3 +104,39 @@ func TestGettingAConnectionEndsWithItsContext(t *testing.T) {
 
 	wg.Wait()
 }
+
+// A client closed while it looks for a node stops looking at once: its state
+// machine ends, not after the attempts left and the waits between them, and
+// the call waiting is told the client closed.
+func TestAClientClosedWhileLookingStopsLooking(t *testing.T) {
+	config := downConfig(t)
+	config.MaxDiscoverAttempts = 10
+	config.DiscoveryInterval = 10_000 // ten seconds between tries: closing must not wait them out
+
+	client := &grpcClient{
+		channel: make(chan msg),
+		done:    make(chan struct{}),
+		once:    new(sync.Once),
+		logger:  &logger{callback: NoopLogging()},
+	}
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+		connectionStateMachine(config, client)
+	}()
+
+	ask := newGetConnectionMsg()
+	client.channel <- ask // it looks: the first try fails, then it waits, or sees the close at once
+	client.close()
+
+	select {
+	case <-ended:
+	case <-time.After(time.Second):
+		t.Fatal("the state machine still looks for a node after its client closed")
+	}
+
+	var kdbErr *Error
+	require.True(t, errors.As((<-ask.channel).err, &kdbErr), "the client's error")
+	assert.Equal(t, ErrorCodeConnectionClosed, kdbErr.Code())
+}
