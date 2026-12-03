@@ -280,8 +280,7 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 						resp := newErroredConnectionHandle(err)
 						evt.channel <- resp
 						close(evt.channel)
-						client.closeWith(err)
-						return
+						continue // the next call looks again: the server may be up by then
 					}
 
 					state.correlation = uuid.New()
