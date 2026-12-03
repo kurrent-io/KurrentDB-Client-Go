@@ -552,6 +552,11 @@ func allowedNodeState() []gossipApi.MemberInfo_VNodeState {
 	}
 }
 
+// errClosedWhileLooking is a discovery ended by the client's Close.
+func errClosedWhileLooking() error {
+	return &Error{code: ErrorCodeConnectionClosed, err: fmt.Errorf("connection is closed")}
+}
+
 func discoverNode(conf Configuration, done <-chan struct{}, logger *logger) (*grpc.ClientConn, *serverInfo, error) {
 	var serverInfo *serverInfo = nil
 	var lastErr error
@@ -582,6 +587,13 @@ func discoverNode(conf Configuration, done <-chan struct{}, logger *logger) (*gr
 		attempt += 1
 		logger.info("discovery attempt %v/%v", attempt, conf.MaxDiscoverAttempts)
 		for _, candidate := range candidates {
+			// Close ends the look before the next seed, as it ends the wait between attempts.
+			select {
+			case <-done:
+				return nil, nil, errClosedWhileLooking()
+			default:
+			}
+
 			logger.debug("trying candidate '%s'...", candidate)
 			connection, err := createGrpcConnection(&conf, candidate)
 			if err != nil {
@@ -660,7 +672,7 @@ func discoverNode(conf Configuration, done <-chan struct{}, logger *logger) (*gr
 		case <-done:
 			wait.Stop()
 
-			return nil, nil, &Error{code: ErrorCodeConnectionClosed, err: fmt.Errorf("connection is closed")}
+			return nil, nil, errClosedWhileLooking()
 		}
 	}
 

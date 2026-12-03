@@ -140,3 +140,77 @@ func TestAClientClosedWhileLookingStopsLooking(t *testing.T) {
 	require.True(t, errors.As((<-ask.channel).err, &kdbErr), "the client's error")
 	assert.Equal(t, ErrorCodeConnectionClosed, kdbErr.Code())
 }
+
+// A host that takes connections and never answers: a call to it ends only at
+// its timeout.
+func blackHole(t *testing.T) string {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			t.Cleanup(func() { _ = conn.Close() })
+		}
+	}()
+
+	return listener.Addr().String()
+}
+
+// A discovery started after the client closed tries no seed: it ends at once,
+// not after a gossip timeout per seed.
+func TestADiscoveryOfAClosedClientTriesNoSeed(t *testing.T) {
+	config, err := ParseConnectionString("kurrentdb://" + blackHole(t) + "," + blackHole(t) +
+		"?tls=false&maxDiscoverAttempts=1&gossipTimeout=2")
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	close(done)
+
+	start := time.Now()
+	_, _, err = discoverNode(*config, done, &logger{callback: NoopLogging()})
+
+	var kdbErr *Error
+	require.ErrorAs(t, err, &kdbErr)
+	assert.Equal(t, ErrorCodeConnectionClosed, kdbErr.Code())
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+}
+
+// A request for a connection taken after the client closed is told the client
+// closed: its discovery tries no seed.
+func TestARequestTakenAfterCloseTriesNoSeed(t *testing.T) {
+	config, err := ParseConnectionString("kurrentdb://" + blackHole(t) + "?tls=false&maxDiscoverAttempts=1&gossipTimeout=2")
+	require.NoError(t, err)
+
+	for range 20 { // the state machine's select picks at random between the request and the close
+		client := &grpcClient{
+			channel: make(chan msg, 1),
+			done:    make(chan struct{}),
+			once:    new(sync.Once),
+			logger:  &logger{callback: NoopLogging()},
+		}
+		ask := newGetConnectionMsg()
+		client.channel <- ask // waiting before the close, as a caller blocked on send would be
+		client.close()
+
+		start := time.Now()
+		connectionStateMachine(*config, client)
+
+		select {
+		case resp := <-ask.channel:
+			var kdbErr *Error
+			require.ErrorAs(t, resp.err, &kdbErr)
+			assert.Equal(t, ErrorCodeConnectionClosed, kdbErr.Code())
+		default: // it saw the close first and never took the request
+		}
+
+		require.Less(t, time.Since(start), 500*time.Millisecond, "a discovery ran after the close")
+	}
+}
