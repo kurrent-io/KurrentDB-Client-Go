@@ -130,7 +130,7 @@ func (conf *Configuration) resolveRequestCredentials(ctx context.Context, perCal
 
 func (conf *Configuration) applyLogger(level LogLevel, format string, args ...interface{}) {
 	if conf.Logger != nil {
-		conf.Logger(level, format, args)
+		conf.Logger(level, format, args...)
 	}
 }
 
