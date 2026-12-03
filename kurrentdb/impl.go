@@ -273,15 +273,14 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 			{
 				// Means we need to create a grpc connection.
 				if state.correlation == uuid.Nil {
-					conn, serverInfo, err := discoverNode(state.config, logger)
+					conn, serverInfo, err := discoverNode(state.config, client.done, logger)
 
 					if err != nil {
 						state.lastError = err
 						resp := newErroredConnectionHandle(err)
 						evt.channel <- resp
 						close(evt.channel)
-						client.closeWith(err)
-						return
+						continue // the next call looks again: the server may be up by then
 					}
 
 					state.correlation = uuid.New()
@@ -553,7 +552,12 @@ func allowedNodeState() []gossipApi.MemberInfo_VNodeState {
 	}
 }
 
-func discoverNode(conf Configuration, logger *logger) (*grpc.ClientConn, *serverInfo, error) {
+// errClosedWhileLooking is a discovery ended by the client's Close.
+func errClosedWhileLooking() error {
+	return &Error{code: ErrorCodeConnectionClosed, err: fmt.Errorf("connection is closed")}
+}
+
+func discoverNode(conf Configuration, done <-chan struct{}, logger *logger) (*grpc.ClientConn, *serverInfo, error) {
 	var serverInfo *serverInfo = nil
 	var lastErr error
 	var candidates []string
@@ -583,6 +587,13 @@ func discoverNode(conf Configuration, logger *logger) (*grpc.ClientConn, *server
 		attempt += 1
 		logger.info("discovery attempt %v/%v", attempt, conf.MaxDiscoverAttempts)
 		for _, candidate := range candidates {
+			// Close ends the look before the next seed, as it ends the wait between attempts.
+			select {
+			case <-done:
+				return nil, nil, errClosedWhileLooking()
+			default:
+			}
+
 			logger.debug("trying candidate '%s'...", candidate)
 			connection, err := createGrpcConnection(&conf, candidate)
 			if err != nil {
@@ -654,7 +665,15 @@ func discoverNode(conf Configuration, logger *logger) (*grpc.ClientConn, *server
 			return connection, serverInfo, nil
 		}
 
-		time.Sleep(time.Duration(conf.DiscoveryInterval) * time.Millisecond)
+		// Close ends the wait between attempts.
+		wait := time.NewTimer(time.Duration(conf.DiscoveryInterval) * time.Millisecond)
+		select {
+		case <-wait.C:
+		case <-done:
+			wait.Stop()
+
+			return nil, nil, errClosedWhileLooking()
+		}
 	}
 
 	return nil, nil, &Error{
