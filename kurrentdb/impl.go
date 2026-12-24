@@ -264,7 +264,9 @@ func (conn *trackedConn) Invoke(ctx context.Context, method string, args any, re
 
 func (conn *trackedConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	conn.running.Add(1)
-	opts = append(opts, grpc.OnFinish(func(error) { conn.running.Add(-1) }))
+	// gRPC runs the callback twice when the context is already done.
+	finish := sync.OnceFunc(func() { conn.running.Add(-1) })
+	opts = append(opts, grpc.OnFinish(func(error) { finish() }))
 
 	return conn.ClientConn.NewStream(ctx, desc, method, opts...)
 }
@@ -328,13 +330,17 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 						return
 					}
 
-					if old := state.connection; old != nil {
-						if old.Target() == conn.Target() && old.GetState() == connectivity.Ready {
+					old := state.connection
+					if old != nil && old.Target() == conn.Target() && old.GetState() == connectivity.Ready {
+						// The same address can lead to different servers, so the features must come from the kept connection.
+						if oldInfo, err := getSupportedMethods(context.Background(), &state.config, old); err == nil {
 							_ = conn.Close()
-							conn = old
-						} else {
-							go client.drain(old)
+							conn, serverInfo, old = old, oldInfo, nil
 						}
+					}
+
+					if old != nil {
+						go client.drain(old)
 					}
 
 					state.correlation = uuid.New()
