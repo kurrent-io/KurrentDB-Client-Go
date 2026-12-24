@@ -51,6 +51,7 @@ func (connection *PersistentSubscription) Recv() *PersistentSubscriptionEvent {
 	result, err := connection.client.Recv()
 	if err != nil {
 		atomic.StoreInt32(connection.closed, 1)
+		connection.cancel()
 
 		connection.logger.error("subscription has dropped. Reason: %v", err)
 

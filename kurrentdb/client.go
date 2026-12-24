@@ -58,6 +58,7 @@ func (client *Client) AppendToStream(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	streamsClient := api.NewStreamsClient(handle.Connection())
 	var headers, trailers metadata.MD
 	callOptions := []grpc.CallOption{grpc.Header(&headers), grpc.Trailer(&trailers)}
@@ -207,6 +208,7 @@ func (client *Client) MultiStreamAppend(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	if !handle.SupportsFeature(featureMultiStreamAppend) {
 		return nil, unsupportedFeatureError()
@@ -330,6 +332,7 @@ func (client *Client) AppendRecords(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	if !handle.SupportsFeature(featureAppendRecords) {
 		return nil, unsupportedFeatureError()
@@ -505,6 +508,7 @@ func (client *Client) DeleteStream(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	streamsClient := api.NewStreamsClient(handle.Connection())
 	var headers, trailers metadata.MD
 	callOptions := []grpc.CallOption{grpc.Header(&headers), grpc.Trailer(&trailers)}
@@ -535,6 +539,7 @@ func (client *Client) TombstoneStream(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	streamsClient := api.NewStreamsClient(handle.Connection())
 	var headers, trailers metadata.MD
 	callOptions := []grpc.CallOption{grpc.Header(&headers), grpc.Trailer(&trailers)}
@@ -564,6 +569,7 @@ func (client *Client) ReadStream(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	streamsClient := api.NewStreamsClient(handle.Connection())
 
 	return readInternal(context, client, &opts, handle, streamsClient, readRequest)
@@ -580,6 +586,7 @@ func (client *Client) ReadAll(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	streamsClient := api.NewStreamsClient(handle.Connection())
 	readRequest := toReadAllRequest(opts.Direction, opts.From, count, opts.ResolveLinkTos)
 	return readInternal(context, client, &opts, handle, streamsClient, readRequest)
@@ -599,6 +606,7 @@ func (client *Client) SubscribeToStream(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	var headers, trailers metadata.MD
 	callOptions := []grpc.CallOption{grpc.Header(&headers), grpc.Trailer(&trailers)}
 	callOptions, ctx, cancel := configureGrpcCall(parent, client.config, &opts, callOptions, client.grpcClient.perRPCCredentials)
@@ -624,6 +632,7 @@ func (client *Client) SubscribeToStream(
 	case *api.ReadResp_Confirmation:
 		{
 			confirmation := readResult.GetConfirmation()
+			handle.holdUntil(ctx)
 			return newSubscription(client, handle, cancel, readClient, confirmation.SubscriptionId), nil
 		}
 	}
@@ -644,6 +653,7 @@ func (client *Client) SubscribeToAll(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 	streamsClient := api.NewStreamsClient(handle.Connection())
 	var headers, trailers metadata.MD
 	callOptions := []grpc.CallOption{grpc.Header(&headers), grpc.Trailer(&trailers)}
@@ -678,6 +688,7 @@ func (client *Client) SubscribeToAll(
 	case *api.ReadResp_Confirmation:
 		{
 			confirmation := readResult.GetConfirmation()
+			handle.holdUntil(ctx)
 			return newSubscription(client, handle, cancel, readClient, confirmation.SubscriptionId), nil
 		}
 	}
@@ -697,6 +708,7 @@ func (client *Client) SubscribeToPersistentSubscription(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	persistentSubscriptionClient := newPersistentClient(client.grpcClient, persistentProto.NewPersistentSubscriptionsClient(handle.Connection()))
 
@@ -722,6 +734,7 @@ func (client *Client) SubscribeToPersistentSubscriptionToAll(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	if !handle.SupportsFeature(featurePersistentSubscriptionToAll) {
 		return nil, unsupportedFeatureError()
@@ -755,6 +768,7 @@ func (client *Client) CreatePersistentSubscription(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 	persistentSubscriptionClient := newPersistentClient(client.grpcClient, persistentProto.NewPersistentSubscriptionsClient(handle.Connection()))
 
 	if options.Settings == nil {
@@ -780,6 +794,7 @@ func (client *Client) CreatePersistentSubscriptionToAll(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	if !handle.SupportsFeature(featurePersistentSubscriptionToAll) {
 		return unsupportedFeatureError()
@@ -822,6 +837,7 @@ func (client *Client) UpdatePersistentSubscription(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 	persistentSubscriptionClient := newPersistentClient(client.grpcClient, persistentProto.NewPersistentSubscriptionsClient(handle.Connection()))
 
 	if options.Settings == nil {
@@ -843,6 +859,7 @@ func (client *Client) UpdatePersistentSubscriptionToAll(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	if !handle.SupportsFeature(featurePersistentSubscriptionToAll) {
 		return unsupportedFeatureError()
@@ -864,6 +881,7 @@ func (client *Client) DeletePersistentSubscription(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 	persistentSubscriptionClient := newPersistentClient(client.grpcClient, persistentProto.NewPersistentSubscriptionsClient(handle.Connection()))
 
 	return persistentSubscriptionClient.DeleteStreamSubscription(ctx, client.config, &options, handle, streamName, groupName)
@@ -879,6 +897,7 @@ func (client *Client) DeletePersistentSubscriptionToAll(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	if !handle.SupportsFeature(featurePersistentSubscriptionToAll) {
 		return unsupportedFeatureError()
@@ -904,6 +923,7 @@ func (client *Client) replayParkedMessages(ctx context.Context, streamName strin
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	var finalStreamName *string
 	if streamName != "$all" {
@@ -943,6 +963,7 @@ func (client *Client) listPersistentSubscriptionsInternal(ctx context.Context, s
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	if streamName != nil && *streamName == "$all" && !handle.SupportsFeature(featurePersistentSubscriptionToAll) {
 		return nil, unsupportedFeatureError()
@@ -975,6 +996,7 @@ func (client *Client) getPersistentSubscriptionInfoInternal(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	if streamName != nil && *streamName == "$all" && !handle.SupportsFeature(featurePersistentSubscriptionToAll) {
 		return nil, unsupportedFeatureError()
@@ -1000,6 +1022,7 @@ func (client *Client) RestartPersistentSubscriptionSubsystem(ctx context.Context
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	if handle.SupportsFeature(featurePersistentSubscriptionManagement) {
 		persistentClient := newPersistentClient(client.grpcClient, persistentProto.NewPersistentSubscriptionsClient(handle.Connection()))
@@ -1037,6 +1060,8 @@ func readInternal(
 		trailers: &trailers,
 	}
 
+	handle.holdUntil(ctx)
+
 	return newReadStream(params), nil
 }
 
@@ -1046,6 +1071,7 @@ func (client *Client) Gossip(ctx context.Context) ([]*gossip.MemberInfo, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	gossipClient := gossip.NewGossipClient(handle.Connection())
 	clusterInfo, err := gossipClient.Read(ctx, &shared.Empty{})

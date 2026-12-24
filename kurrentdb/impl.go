@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -136,6 +137,13 @@ func (client *grpcClient) getConnectionHandle(ctx context.Context) (*connectionH
 	case <-client.done:
 		return nil, client.closedError()
 	case <-ctx.Done():
+		// The answer still arrives, and the connection in it has to be released.
+		go func() {
+			if resp := <-msg.channel; resp.err == nil {
+				resp.release()
+			}
+		}()
+
 		return nil, contextError(ctx)
 	}
 }
@@ -174,7 +182,7 @@ func newGetConnectionMsg() getConnection {
 
 type connectionState struct {
 	correlation uuid.UUID
-	connection  *grpc.ClientConn
+	connection  *sharedConn
 	serverInfo  *serverInfo
 	config      Configuration
 	lastError   error
@@ -195,7 +203,7 @@ type msg interface {
 
 type connectionHandle struct {
 	id         uuid.UUID
-	connection *grpc.ClientConn
+	connection *sharedConn
 	serverInfo *serverInfo
 	err        error
 }
@@ -205,7 +213,18 @@ func (handle *connectionHandle) Id() uuid.UUID {
 }
 
 func (handle *connectionHandle) Connection() *grpc.ClientConn {
-	return handle.connection
+	return handle.connection.ClientConn
+}
+
+// release lets go of the connection. Every handle from getConnectionHandle has to be released once.
+func (handle *connectionHandle) release() {
+	handle.connection.release()
+}
+
+// holdUntil keeps the connection for a stream that outlives the function that opened it.
+func (handle *connectionHandle) holdUntil(ctx context.Context) {
+	handle.connection.retain()
+	context.AfterFunc(ctx, handle.connection.release)
 }
 
 func (handle *connectionHandle) SupportsFeature(feature int) bool {
@@ -239,12 +258,52 @@ func newErroredConnectionHandle(err error) connectionHandle {
 	}
 }
 
-func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *grpc.ClientConn) connectionHandle {
+func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *sharedConn) connectionHandle {
+	connection.retain()
+
 	return connectionHandle{
 		id:         id,
 		connection: connection,
 		serverInfo: serverInfo,
 	}
+}
+
+// sharedConn counts who holds a connection: the client while it is the current one, every handle, and every open stream.
+type sharedConn struct {
+	*grpc.ClientConn
+	holders atomic.Int64
+	unused  chan struct{}
+}
+
+func newSharedConn(conn *grpc.ClientConn) *sharedConn {
+	c := &sharedConn{ClientConn: conn, unused: make(chan struct{})}
+	c.retain()
+
+	return c
+}
+
+func (conn *sharedConn) retain() {
+	conn.holders.Add(1)
+}
+
+func (conn *sharedConn) release() {
+	if conn.holders.Add(-1) == 0 {
+		close(conn.unused)
+	}
+}
+
+// retire stops handing out a connection. It closes when its last holder lets go, or when the client closes.
+func (client *grpcClient) retire(conn *sharedConn) {
+	conn.release()
+
+	go func() {
+		select {
+		case <-conn.unused:
+		case <-client.done:
+		}
+
+		_ = conn.Close()
+	}()
 }
 
 func connectionStateMachine(config Configuration, client *grpcClient) {
@@ -285,36 +344,25 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 					}
 
 					state.correlation = uuid.New()
-					state.connection = conn
+					state.connection = newSharedConn(conn)
 					state.serverInfo = serverInfo
-
-					resp := newConnectionHandle(state.correlation, serverInfo, conn)
-					evt.channel <- resp
-					close(evt.channel)
-				} else {
-					handle := connectionHandle{
-						id:         state.correlation,
-						connection: state.connection,
-						serverInfo: state.serverInfo,
-						err:        nil,
-					}
-
-					evt.channel <- handle
-					close(evt.channel)
 				}
+
+				evt.channel <- newConnectionHandle(state.correlation, state.serverInfo, state.connection)
+				close(evt.channel)
 			}
 		case reconnect:
 			if evt.correlation == state.correlation {
+				if state.connection != nil {
+					client.retire(state.connection)
+					state.connection = nil
+				}
+
 				if evt.endpoint == nil {
 					// Means that in the next iteration cycle, the discovery process will start.
 					state.correlation = uuid.Nil
 					logger.info("starting a new discovery process")
 					continue
-				}
-
-				if state.connection != nil {
-					_ = state.connection.Close()
-					state.connection = nil
 				}
 
 				logger.info("Connecting to leader node %s ...", evt.endpoint.String())
@@ -335,7 +383,7 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 				}
 
 				state.correlation = uuid.New()
-				state.connection = conn
+				state.connection = newSharedConn(conn)
 				state.serverInfo = serverInfo
 
 				logger.info("successfully connected to leader node %s", evt.endpoint.String())

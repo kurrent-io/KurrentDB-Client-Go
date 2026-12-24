@@ -51,6 +51,7 @@ func (stream *ReadStream) Recv() (*ResolvedEvent, error) {
 			err = stream.params.client.handleError(stream.params.handle, *stream.params.trailers, err)
 		}
 
+		stream.params.cancel()
 		return nil, err
 	}
 
@@ -60,6 +61,7 @@ func (stream *ReadStream) Recv() (*ResolvedEvent, error) {
 		return &resolvedEvent, nil
 	case *api.ReadResp_StreamNotFound_:
 		atomic.StoreInt32(stream.closed, 1)
+		stream.params.cancel()
 		streamName := string(msg.Content.(*api.ReadResp_StreamNotFound_).StreamNotFound.StreamIdentifier.StreamName)
 		return nil, &Error{code: ErrorCodeResourceNotFound, err: fmt.Errorf("stream '%s' is not found", streamName)}
 	}

@@ -81,6 +81,7 @@ func (client *ProjectionClient) Create(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -123,6 +124,7 @@ func (client *ProjectionClient) Update(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -161,6 +163,7 @@ func (client *ProjectionClient) Delete(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -190,6 +193,7 @@ func (client *ProjectionClient) Enable(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -233,6 +237,7 @@ func (client *ProjectionClient) disable(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -260,6 +265,7 @@ func (client *ProjectionClient) Reset(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -287,6 +293,7 @@ func (client *ProjectionClient) GetResult(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -318,6 +325,7 @@ func (client *ProjectionClient) GetState(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -348,6 +356,7 @@ func (client *ProjectionClient) RestartSubsystem(
 	if err != nil {
 		return err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD
@@ -454,6 +463,7 @@ func (client *ProjectionClient) listInternal(
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	projClient := projections.NewProjectionsClient(handle.Connection())
 	var headers, trailers metadata.MD

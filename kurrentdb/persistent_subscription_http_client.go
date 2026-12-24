@@ -116,6 +116,7 @@ func (client *Client) getBaseUrl(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer handle.release()
 
 	var protocol string
 	if client.config.DisableTLS {

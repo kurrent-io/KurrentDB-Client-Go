@@ -15,6 +15,7 @@ func (client *Client) GetServerVersion() (*ServerVersion, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer handle.release()
 
 	return handle.GetServerVersion()
 }

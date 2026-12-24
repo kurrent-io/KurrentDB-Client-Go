@@ -82,6 +82,7 @@ func (sub *Subscription) Recv() *SubscriptionEvent {
 			}
 
 			atomic.StoreInt32(sub.closed, 1)
+			sub.cancel()
 			return &SubscriptionEvent{
 				SubscriptionDropped: &dropped,
 			}
