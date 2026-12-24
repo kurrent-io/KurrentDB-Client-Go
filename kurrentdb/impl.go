@@ -328,6 +328,7 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 
 				serverInfo, err := getSupportedMethods(context.Background(), &state.config, conn)
 				if err != nil {
+					_ = conn.Close()
 					logger.error("exception when fetching server features from suggested node %s: %v", evt.endpoint.String(), err)
 					state.correlation = uuid.Nil
 					continue
