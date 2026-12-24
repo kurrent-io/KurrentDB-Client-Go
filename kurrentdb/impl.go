@@ -18,7 +18,6 @@ import (
 	"github.com/kurrent-io/KurrentDB-Client-Go/protos/kurrentdb/protocols/v1/shared"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
@@ -138,6 +137,13 @@ func (client *grpcClient) getConnectionHandle(ctx context.Context) (*connectionH
 	case <-client.done:
 		return nil, client.closedError()
 	case <-ctx.Done():
+		// The answer still arrives, and the connection in it has to be released.
+		go func() {
+			if resp := <-msg.channel; resp.err == nil {
+				resp.release()
+			}
+		}()
+
 		return nil, contextError(ctx)
 	}
 }
@@ -176,7 +182,7 @@ func newGetConnectionMsg() getConnection {
 
 type connectionState struct {
 	correlation uuid.UUID
-	connection  *trackedConn
+	connection  *sharedConn
 	serverInfo  *serverInfo
 	config      Configuration
 	lastError   error
@@ -197,7 +203,7 @@ type msg interface {
 
 type connectionHandle struct {
 	id         uuid.UUID
-	connection *trackedConn
+	connection *sharedConn
 	serverInfo *serverInfo
 	err        error
 }
@@ -206,8 +212,19 @@ func (handle *connectionHandle) Id() uuid.UUID {
 	return handle.id
 }
 
-func (handle *connectionHandle) Connection() *trackedConn {
-	return handle.connection
+func (handle *connectionHandle) Connection() *grpc.ClientConn {
+	return handle.connection.ClientConn
+}
+
+// release lets go of the connection. Every handle from getConnectionHandle has to be released once.
+func (handle *connectionHandle) release() {
+	handle.connection.release()
+}
+
+// holdUntil keeps the connection for a stream that outlives the function that opened it.
+func (handle *connectionHandle) holdUntil(ctx context.Context) {
+	handle.connection.retain()
+	context.AfterFunc(ctx, handle.connection.release)
 }
 
 func (handle *connectionHandle) SupportsFeature(feature int) bool {
@@ -241,7 +258,9 @@ func newErroredConnectionHandle(err error) connectionHandle {
 	}
 }
 
-func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *trackedConn) connectionHandle {
+func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *sharedConn) connectionHandle {
+	connection.retain()
+
 	return connectionHandle{
 		id:         id,
 		connection: connection,
@@ -249,61 +268,47 @@ func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *track
 	}
 }
 
-// trackedConn counts its running calls, so that drain knows when it can close it.
-type trackedConn struct {
+// sharedConn counts who holds a connection: the client while it is the current one, every handle, and every open stream.
+type sharedConn struct {
 	*grpc.ClientConn
-	running atomic.Int64
+	holders atomic.Int64
+	unused  chan struct{}
 }
 
-func (conn *trackedConn) Invoke(ctx context.Context, method string, args any, reply any, opts ...grpc.CallOption) error {
-	conn.running.Add(1)
-	defer conn.running.Add(-1)
+func newSharedConn(conn *grpc.ClientConn) *sharedConn {
+	c := &sharedConn{ClientConn: conn, unused: make(chan struct{})}
+	c.retain()
 
-	return conn.ClientConn.Invoke(ctx, method, args, reply, opts...)
+	return c
 }
 
-func (conn *trackedConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	conn.running.Add(1)
-	// gRPC runs the callback twice when the context is already done.
-	finish := sync.OnceFunc(func() { conn.running.Add(-1) })
-	opts = append(opts, grpc.OnFinish(func(error) { finish() }))
-
-	return conn.ClientConn.NewStream(ctx, desc, method, opts...)
+func (conn *sharedConn) retain() {
+	conn.holders.Add(1)
 }
 
-// drain closes a replaced connection once its running calls have finished, or when the client is closed.
-func (client *grpcClient) drain(conn *trackedConn) {
-	defer conn.Close()
-
-	// Waiting before the first check lets a call that already picked this connection start on it.
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			if conn.running.Load() == 0 {
-				return
-			}
-		case <-client.done:
-			return
-		}
+func (conn *sharedConn) release() {
+	if conn.holders.Add(-1) == 0 {
+		close(conn.unused)
 	}
+}
+
+// retire stops handing out a connection. It closes when its last holder lets go, or when the client closes.
+func (client *grpcClient) retire(conn *sharedConn) {
+	conn.release()
+
+	go func() {
+		select {
+		case <-conn.unused:
+		case <-client.done:
+		}
+
+		_ = conn.Close()
+	}()
 }
 
 func connectionStateMachine(config Configuration, client *grpcClient) {
 	state := newConnectionState(config)
 	logger := client.logger
-
-	defer func() {
-		if state.connection != nil {
-			err := state.connection.Close()
-
-			if err != nil {
-				logger.warn("error when closing gRPC connection. %v", err)
-			}
-		}
-	}()
 
 	for {
 		var msg msg
@@ -311,6 +316,14 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 		select {
 		case msg = <-client.channel:
 		case <-client.done:
+			if state.connection != nil {
+				err := state.connection.Close()
+
+				if err != nil {
+					logger.warn("error when closing gRPC connection. %v", err)
+				}
+			}
+
 			return
 		}
 
@@ -330,50 +343,26 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 						return
 					}
 
-					old := state.connection
-					if old != nil && old.Target() == conn.Target() && old.GetState() == connectivity.Ready {
-						// The same address can lead to different servers, so the features must come from the kept connection.
-						if oldInfo, err := getSupportedMethods(context.Background(), &state.config, old); err == nil {
-							_ = conn.Close()
-							conn, serverInfo, old = old, oldInfo, nil
-						}
-					}
-
-					if old != nil {
-						go client.drain(old)
-					}
-
 					state.correlation = uuid.New()
-					state.connection = conn
+					state.connection = newSharedConn(conn)
 					state.serverInfo = serverInfo
-
-					resp := newConnectionHandle(state.correlation, serverInfo, conn)
-					evt.channel <- resp
-					close(evt.channel)
-				} else {
-					handle := connectionHandle{
-						id:         state.correlation,
-						connection: state.connection,
-						serverInfo: state.serverInfo,
-						err:        nil,
-					}
-
-					evt.channel <- handle
-					close(evt.channel)
 				}
+
+				evt.channel <- newConnectionHandle(state.correlation, state.serverInfo, state.connection)
+				close(evt.channel)
 			}
 		case reconnect:
 			if evt.correlation == state.correlation {
+				if state.connection != nil {
+					client.retire(state.connection)
+					state.connection = nil
+				}
+
 				if evt.endpoint == nil {
 					// Means that in the next iteration cycle, the discovery process will start.
 					state.correlation = uuid.Nil
 					logger.info("starting a new discovery process")
 					continue
-				}
-
-				if state.connection != nil {
-					go client.drain(state.connection)
-					state.connection = nil
 				}
 
 				logger.info("Connecting to leader node %s ...", evt.endpoint.String())
@@ -394,7 +383,7 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 				}
 
 				state.correlation = uuid.New()
-				state.connection = conn
+				state.connection = newSharedConn(conn)
 				state.serverInfo = serverInfo
 
 				logger.info("successfully connected to leader node %s", evt.endpoint.String())
@@ -412,7 +401,7 @@ func (msg reconnect) isMsg() {}
 
 const maxInboundMessageLength = 17 * 1_024 * 1_024 // 17 MiB
 
-func createGrpcConnection(conf *Configuration, address string) (*trackedConn, error) {
+func createGrpcConnection(conf *Configuration, address string) (*grpc.ClientConn, error) {
 	var opts []grpc.DialOption
 	var transport credentials.TransportCredentials
 
@@ -450,7 +439,7 @@ func createGrpcConnection(conf *Configuration, address string) (*trackedConn, er
 		return nil, fmt.Errorf("failed to initialize connection to %s. Reason: %w", address, err)
 	}
 
-	return &trackedConn{ClientConn: conn}, nil
+	return conn, nil
 }
 
 const (
@@ -471,7 +460,7 @@ type serverInfo struct {
 	featureFlags int
 }
 
-func getSupportedMethods(ctx context.Context, conf *Configuration, conn *trackedConn) (*serverInfo, error) {
+func getSupportedMethods(ctx context.Context, conf *Configuration, conn *grpc.ClientConn) (*serverInfo, error) {
 	client := server_features.NewServerFeaturesClient(conn)
 	newCtx, cancel := context.WithTimeout(ctx, time.Duration(conf.GossipTimeout)*time.Second)
 	defer cancel()
@@ -613,7 +602,7 @@ func allowedNodeState() []gossipApi.MemberInfo_VNodeState {
 	}
 }
 
-func discoverNode(conf Configuration, logger *logger) (*trackedConn, *serverInfo, error) {
+func discoverNode(conf Configuration, logger *logger) (*grpc.ClientConn, *serverInfo, error) {
 	var serverInfo *serverInfo = nil
 	var lastErr error
 	var candidates []string

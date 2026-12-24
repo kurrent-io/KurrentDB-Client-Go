@@ -48,6 +48,7 @@ func (client *persistentClient) ConnectToPersistentSubscription(
 	switch readResult.Content.(type) {
 	case *persistent.ReadResp_SubscriptionConfirmation_:
 		{
+			handle.holdUntil(ctx)
 			asyncConnection := newPersistentSubscription(
 				readClient,
 				readResult.GetSubscriptionConfirmation().SubscriptionId,
