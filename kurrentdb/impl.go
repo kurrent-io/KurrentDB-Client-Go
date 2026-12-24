@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,6 +18,7 @@ import (
 	"github.com/kurrent-io/KurrentDB-Client-Go/protos/kurrentdb/protocols/v1/shared"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
@@ -174,7 +176,7 @@ func newGetConnectionMsg() getConnection {
 
 type connectionState struct {
 	correlation uuid.UUID
-	connection  *grpc.ClientConn
+	connection  *trackedConn
 	serverInfo  *serverInfo
 	config      Configuration
 	lastError   error
@@ -195,7 +197,7 @@ type msg interface {
 
 type connectionHandle struct {
 	id         uuid.UUID
-	connection *grpc.ClientConn
+	connection *trackedConn
 	serverInfo *serverInfo
 	err        error
 }
@@ -204,7 +206,7 @@ func (handle *connectionHandle) Id() uuid.UUID {
 	return handle.id
 }
 
-func (handle *connectionHandle) Connection() *grpc.ClientConn {
+func (handle *connectionHandle) Connection() *trackedConn {
 	return handle.connection
 }
 
@@ -239,7 +241,7 @@ func newErroredConnectionHandle(err error) connectionHandle {
 	}
 }
 
-func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *grpc.ClientConn) connectionHandle {
+func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *trackedConn) connectionHandle {
 	return connectionHandle{
 		id:         id,
 		connection: connection,
@@ -247,9 +249,59 @@ func newConnectionHandle(id uuid.UUID, serverInfo *serverInfo, connection *grpc.
 	}
 }
 
+// trackedConn counts its running calls, so that drain knows when it can close it.
+type trackedConn struct {
+	*grpc.ClientConn
+	running atomic.Int64
+}
+
+func (conn *trackedConn) Invoke(ctx context.Context, method string, args any, reply any, opts ...grpc.CallOption) error {
+	conn.running.Add(1)
+	defer conn.running.Add(-1)
+
+	return conn.ClientConn.Invoke(ctx, method, args, reply, opts...)
+}
+
+func (conn *trackedConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	conn.running.Add(1)
+	opts = append(opts, grpc.OnFinish(func(error) { conn.running.Add(-1) }))
+
+	return conn.ClientConn.NewStream(ctx, desc, method, opts...)
+}
+
+// drain closes a replaced connection once its running calls have finished, or when the client is closed.
+func (client *grpcClient) drain(conn *trackedConn) {
+	defer conn.Close()
+
+	// Waiting before the first check lets a call that already picked this connection start on it.
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			if conn.running.Load() == 0 {
+				return
+			}
+		case <-client.done:
+			return
+		}
+	}
+}
+
 func connectionStateMachine(config Configuration, client *grpcClient) {
 	state := newConnectionState(config)
 	logger := client.logger
+
+	defer func() {
+		if state.connection != nil {
+			err := state.connection.Close()
+
+			if err != nil {
+				logger.warn("error when closing gRPC connection. %v", err)
+			}
+		}
+	}()
 
 	for {
 		var msg msg
@@ -257,14 +309,6 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 		select {
 		case msg = <-client.channel:
 		case <-client.done:
-			if state.connection != nil {
-				err := state.connection.Close()
-
-				if err != nil {
-					logger.warn("error when closing gRPC connection. %v", err)
-				}
-			}
-
 			return
 		}
 
@@ -282,6 +326,15 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 						close(evt.channel)
 						client.closeWith(err)
 						return
+					}
+
+					if old := state.connection; old != nil {
+						if old.Target() == conn.Target() && old.GetState() == connectivity.Ready {
+							_ = conn.Close()
+							conn = old
+						} else {
+							go client.drain(old)
+						}
 					}
 
 					state.correlation = uuid.New()
@@ -313,7 +366,7 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 				}
 
 				if state.connection != nil {
-					_ = state.connection.Close()
+					go client.drain(state.connection)
 					state.connection = nil
 				}
 
@@ -353,7 +406,7 @@ func (msg reconnect) isMsg() {}
 
 const maxInboundMessageLength = 17 * 1_024 * 1_024 // 17 MiB
 
-func createGrpcConnection(conf *Configuration, address string) (*grpc.ClientConn, error) {
+func createGrpcConnection(conf *Configuration, address string) (*trackedConn, error) {
 	var opts []grpc.DialOption
 	var transport credentials.TransportCredentials
 
@@ -391,7 +444,7 @@ func createGrpcConnection(conf *Configuration, address string) (*grpc.ClientConn
 		return nil, fmt.Errorf("failed to initialize connection to %s. Reason: %w", address, err)
 	}
 
-	return conn, nil
+	return &trackedConn{ClientConn: conn}, nil
 }
 
 const (
@@ -412,7 +465,7 @@ type serverInfo struct {
 	featureFlags int
 }
 
-func getSupportedMethods(ctx context.Context, conf *Configuration, conn *grpc.ClientConn) (*serverInfo, error) {
+func getSupportedMethods(ctx context.Context, conf *Configuration, conn *trackedConn) (*serverInfo, error) {
 	client := server_features.NewServerFeaturesClient(conn)
 	newCtx, cancel := context.WithTimeout(ctx, time.Duration(conf.GossipTimeout)*time.Second)
 	defer cancel()
@@ -554,7 +607,7 @@ func allowedNodeState() []gossipApi.MemberInfo_VNodeState {
 	}
 }
 
-func discoverNode(conf Configuration, logger *logger) (*grpc.ClientConn, *serverInfo, error) {
+func discoverNode(conf Configuration, logger *logger) (*trackedConn, *serverInfo, error) {
 	var serverInfo *serverInfo = nil
 	var lastErr error
 	var candidates []string
