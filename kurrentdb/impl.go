@@ -305,16 +305,16 @@ func connectionStateMachine(config Configuration, client *grpcClient) {
 			}
 		case reconnect:
 			if evt.correlation == state.correlation {
-				if state.connection != nil {
-					_ = state.connection.Close()
-					state.connection = nil
-				}
-
 				if evt.endpoint == nil {
 					// Means that in the next iteration cycle, the discovery process will start.
 					state.correlation = uuid.Nil
 					logger.info("starting a new discovery process")
 					continue
+				}
+
+				if state.connection != nil {
+					_ = state.connection.Close()
+					state.connection = nil
 				}
 
 				logger.info("Connecting to leader node %s ...", evt.endpoint.String())

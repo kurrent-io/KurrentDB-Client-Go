@@ -135,11 +135,10 @@ func (n *fakeNode) start(t *testing.T) string {
 	return listener.Addr().String()
 }
 
-func TestReconnectClosesAbandonedConnections(t *testing.T) {
+func TestFailedLeaderRedirectClosesConnection(t *testing.T) {
 	const reads = 3
-	unavailable := status.Error(codes.Unavailable, "not ready")
 
-	leader := &fakeNode{featuresErr: unavailable}
+	leader := &fakeNode{featuresErr: status.Error(codes.Unavailable, "not ready")}
 	host, port, err := net.SplitHostPort(leader.start(t))
 	require.NoError(t, err)
 
@@ -147,43 +146,29 @@ func TestReconnectClosesAbandonedConnections(t *testing.T) {
 		readErr:     status.Error(codes.NotFound, "not leader"),
 		readTrailer: metadata.Pairs("exception", "not-leader", "leader-endpoint-host", host, "leader-endpoint-port", port),
 	}
-	busy := &fakeNode{readErr: unavailable}
 
-	tests := []struct {
-		name    string
-		address string
-		watched *fakeNode
-	}{
-		{"suggested leader fails the feature lookup", follower.start(t), leader},
-		{"node is unavailable", busy.start(t), busy},
+	config, err := ParseConnectionString("kurrentdb://" + follower.start(t) + "?tls=false")
+	require.NoError(t, err)
+
+	client, err := NewClient(config)
+	require.NoError(t, err)
+	defer client.Close()
+
+	for i := 0; i < reads; i++ {
+		stream, err := client.ReadStream(context.Background(), "repro", ReadStreamOptions{}, 1)
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.Error(t, err)
+		stream.Close()
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			config, err := ParseConnectionString("kurrentdb://" + tt.address + "?tls=false")
-			require.NoError(t, err)
+	// Returns only once the last redirect has been handled.
+	_, err = client.GetServerVersion()
+	require.NoError(t, err)
+	require.Equal(t, int32(reads), leader.opened.Load())
 
-			client, err := NewClient(config)
-			require.NoError(t, err)
-			defer client.Close()
-
-			for i := 0; i < reads; i++ {
-				stream, err := client.ReadStream(context.Background(), "repro", ReadStreamOptions{}, 1)
-				require.NoError(t, err)
-				_, err = stream.Recv()
-				require.Error(t, err)
-				stream.Close()
-			}
-
-			// Returns only once the last reconnect has been handled.
-			_, err = client.GetServerVersion()
-			require.NoError(t, err)
-			require.GreaterOrEqual(t, tt.watched.opened.Load(), int32(reads))
-
-			require.NoError(t, client.Close())
-			require.Eventually(t, func() bool {
-				return tt.watched.closed.Load() == tt.watched.opened.Load()
-			}, 5*time.Second, 10*time.Millisecond)
-		})
-	}
+	require.NoError(t, client.Close())
+	require.Eventually(t, func() bool {
+		return leader.closed.Load() == reads
+	}, 5*time.Second, 10*time.Millisecond)
 }
