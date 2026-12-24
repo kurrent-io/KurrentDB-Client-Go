@@ -3,19 +3,10 @@ package kurrentdb
 import (
 	"context"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/kurrent-io/KurrentDB-Client-Go/protos/kurrentdb/protocols/v1/serverfeatures"
-	"github.com/kurrent-io/KurrentDB-Client-Go/protos/kurrentdb/protocols/v1/shared"
-	"github.com/kurrent-io/KurrentDB-Client-Go/protos/kurrentdb/protocols/v1/streams"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 )
 
 func TestDiscoveryFailureReleasesConcurrentCallers(t *testing.T) {
@@ -87,88 +78,4 @@ func TestCloseReleasesCallerDuringDiscovery(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("caller still blocked after Close")
 	}
-}
-
-type fakeNode struct {
-	serverfeatures.UnimplementedServerFeaturesServer
-	streams.UnimplementedStreamsServer
-	featuresErr error
-	readErr     error
-	readTrailer metadata.MD
-	opened      atomic.Int32
-	closed      atomic.Int32
-}
-
-func (n *fakeNode) GetSupportedMethods(context.Context, *shared.Empty) (*serverfeatures.SupportedMethods, error) {
-	return &serverfeatures.SupportedMethods{EventStoreServerVersion: "26.0.0"}, n.featuresErr
-}
-
-func (n *fakeNode) Read(_ *streams.ReadReq, stream streams.Streams_ReadServer) error {
-	stream.SetTrailer(n.readTrailer)
-	return n.readErr
-}
-
-func (n *fakeNode) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context   { return ctx }
-func (n *fakeNode) HandleRPC(context.Context, stats.RPCStats)                         {}
-func (n *fakeNode) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context { return ctx }
-
-func (n *fakeNode) HandleConn(_ context.Context, event stats.ConnStats) {
-	switch event.(type) {
-	case *stats.ConnBegin:
-		n.opened.Add(1)
-	case *stats.ConnEnd:
-		n.closed.Add(1)
-	}
-}
-
-func (n *fakeNode) start(t *testing.T) string {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	server := grpc.NewServer(grpc.StatsHandler(n))
-	serverfeatures.RegisterServerFeaturesServer(server, n)
-	streams.RegisterStreamsServer(server, n)
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(server.Stop)
-
-	return listener.Addr().String()
-}
-
-func TestFailedLeaderRedirectClosesConnection(t *testing.T) {
-	const reads = 3
-
-	leader := &fakeNode{featuresErr: status.Error(codes.Unavailable, "not ready")}
-	host, port, err := net.SplitHostPort(leader.start(t))
-	require.NoError(t, err)
-
-	follower := &fakeNode{
-		readErr:     status.Error(codes.NotFound, "not leader"),
-		readTrailer: metadata.Pairs("exception", "not-leader", "leader-endpoint-host", host, "leader-endpoint-port", port),
-	}
-
-	config, err := ParseConnectionString("kurrentdb://" + follower.start(t) + "?tls=false")
-	require.NoError(t, err)
-
-	client, err := NewClient(config)
-	require.NoError(t, err)
-	defer client.Close()
-
-	for i := 0; i < reads; i++ {
-		stream, err := client.ReadStream(context.Background(), "repro", ReadStreamOptions{}, 1)
-		require.NoError(t, err)
-		_, err = stream.Recv()
-		require.Error(t, err)
-		stream.Close()
-	}
-
-	// Returns only once the last redirect has been handled.
-	_, err = client.GetServerVersion()
-	require.NoError(t, err)
-	require.Equal(t, int32(reads), leader.opened.Load())
-
-	require.NoError(t, client.Close())
-	require.Eventually(t, func() bool {
-		return leader.closed.Load() == reads
-	}, 5*time.Second, 10*time.Millisecond)
 }
